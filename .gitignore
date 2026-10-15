@@ -1,3 +1,5 @@
 output/
 node_modules/
-.env
+# .env 故意入库：里面是这对项目的真实对比配置（过滤规则、PATH_ALIAS 都是
+# 逐条调出来的，比模板有价值得多），代价是含本机绝对路径，换机器改
+# PROJECT_A / PROJECT_B 即可。干净模板仍在 .env.example。

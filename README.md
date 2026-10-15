@@ -83,7 +83,9 @@ Reporter     report.json + report.html + 控制台摘要
 
 ## 配置（.env）
 
-复制 `.env.example` 为 `.env`（`.env` 已 gitignore）。优先级：**CLI 参数 > .env > 默认值**。
+复制 `.env.example` 为 `.env` 后按需修改。优先级：**CLI 参数 > .env > 默认值**。
+
+> `.env` **已入库**，且是这两个项目的真实配置（过滤规则与 `PATH_ALIAS` 都是逐条调出来的，比模板有价值）。代价是含本机绝对路径 `PROJECT_A` / `PROJECT_B`，**换机器先改这两行**。`.env.example` 仍是干净模板。
 
 | 键 | 说明 |
 |---|---|
@@ -270,7 +272,7 @@ node src/compare.js [项目A目录 项目B目录] [选项]
 ```
 project-compare/
 ├── docs/PLAN.md            # 实施计划与调研结论
-├── .env                    # 运行配置（gitignore）
+├── .env                    # 运行配置（已入库：含本机绝对路径）
 ├── .env.example            # 配置模板（进版本库）
 ├── scripts/
 │   ├── serve.ps1           # 起服务（先 kill 占用端口的进程）
