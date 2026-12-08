@@ -24,6 +24,7 @@ const HELP = `用法: node src/compare.js [项目A目录 项目B目录] [选项]
 
 .env 支持的键:
   PROJECT_A / PROJECT_B   两个项目目录
+  PROJECTS                页面可切换的项目清单："显示名 [| 模块前缀] => 目录"
   OUT_DIR                 输出目录
   PORT                    server.js 监听端口（默认 18899）
   THRESHOLD               相似度阈值

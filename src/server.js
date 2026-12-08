@@ -9,6 +9,8 @@
  *   GET  /              报告页面
  *   GET  /api/state     摘要 + 是否有未刷新的变更
  *   GET  /api/report    完整对比数据（report.json 内容）
+ *   GET  /api/projects  可切换的项目清单 + 当前项目对
+ *   POST /api/select    切换对比项目对 { a, b }（目录或显示名），并重跑对比
  *   GET  /api/events    SSE：项目文件变更提示
  *   GET  /api/live-diff?key=  现读磁盘计算对比（弹窗用，非快照）
  *   GET  /api/diff-tools      可用的 IDE 对比工具及默认值
@@ -23,8 +25,8 @@ const cp = require('child_process');
 const { buildOptions } = require('./compare');
 const { runCompare } = require('./engine');
 const { comparePair } = require('./comparator');
-const { createNameForms } = require('./normalizer');
-const { normalizeDiffTool } = require('./config');
+const { createNameForms, parsePathAliases } = require('./normalizer');
+const { normalizeDiffTool, dirKey } = require('./config');
 
 const DEFAULT_PORT = 18899;
 const IGNORE_DIR_RE = /(^|\/)(node_modules|target|dist|\.git|\.idea|output)(\/|$)/;
@@ -53,6 +55,12 @@ let comparing = false;
 let lastError = null;
 const sseClients = new Set();
 
+/** 页面可切换的项目清单（来自 .env 的 PROJECTS，已含 PROJECT_A/PROJECT_B） */
+const projects = Array.isArray(opts.projects) ? opts.projects : [];
+
+/** 文件监听句柄：切换项目对时整体重挂 */
+let watchers = [];
+
 function log(...a) { console.log(new Date().toISOString().slice(11, 19), ...a); }
 
 function broadcast(type, payload) {
@@ -68,12 +76,77 @@ function ensureReport() {
   if (fs.existsSync(jsonPath)) {
     try {
       reportData = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      adoptReportPair(reportData.meta);
       return reportData;
     } catch (e) {
       log('report.json 解析失败，将重新对比:', e.message);
     }
   }
   return refresh();
+}
+
+/**
+ * 已生成的报告可能属于上次在页面上选的另一对项目。
+ * 让 opts 跟随报告，避免“启动后又悄悄换回 .env 默认对”。
+ */
+function adoptReportPair(meta) {
+  if (!meta || !meta.dirA || !meta.dirB) return;
+  const a = projects.find((p) => dirKey(p.dir) === dirKey(meta.dirA));
+  const b = projects.find((p) => dirKey(p.dir) === dirKey(meta.dirB));
+  opts.dirA = a ? a.dir : meta.dirA;
+  opts.dirB = b ? b.dir : meta.dirB;
+  opts.nameA = a ? a.name : (meta.projectA || path.basename(opts.dirA));
+  opts.prefixA = a ? a.prefix : (meta.prefixA || opts.nameA);
+  opts.nameB = b ? b.name : (meta.projectB || path.basename(opts.dirB));
+  opts.prefixB = b ? b.prefix : (meta.prefixB || opts.nameB);
+  _formsCache = null;
+}
+
+/** 按目录或显示名查找清单中的项目 */
+function findProject(ref) {
+  const s = String(ref == null ? '' : ref).trim();
+  if (!s) return null;
+  return projects.find((p) => dirKey(p.dir) === dirKey(s))
+    || projects.find((p) => p.name === s)
+    || null;
+}
+
+/** 当前项目对，供接口返回 */
+function currentPair() {
+  return { a: opts.dirA, b: opts.dirB, nameA: opts.nameA, nameB: opts.nameB };
+}
+
+/**
+ * 切换对比项目对：校验 -> 重挂文件监听 -> 重跑对比并生成报告。
+ * 对比是同步的，期间不会处理其他请求，故无需额外加锁。
+ */
+function switchPair(aRef, bRef) {
+  const a = findProject(aRef);
+  const b = findProject(bRef);
+  if (!a) return { ok: false, error: '未知项目 A: ' + aRef };
+  if (!b) return { ok: false, error: '未知项目 B: ' + bRef };
+  if (dirKey(a.dir) === dirKey(b.dir)) return { ok: false, error: '项目 A 与 B 不能相同' };
+  for (const p of [a, b]) {
+    if (!fs.existsSync(p.dir)) return { ok: false, error: '项目目录不存在: ' + p.dir };
+  }
+  const same = dirKey(opts.dirA) === dirKey(a.dir) && dirKey(opts.dirB) === dirKey(b.dir);
+  if (same && reportData) {
+    return { ok: true, unchanged: true, current: currentPair(), summary: reportData.summary };
+  }
+
+  opts.dirA = a.dir;
+  opts.dirB = b.dir;
+  opts.nameA = a.name;
+  opts.prefixA = a.prefix;
+  opts.nameB = b.name;
+  opts.prefixB = b.prefix;
+  _formsCache = null;
+  rewatch();
+
+  log(`切换对比项目: ${a.name} (${a.dir}) <-> ${b.name} (${b.dir})`);
+  const d = refresh();
+  broadcast('switched', Object.assign({ projectA: a.name, projectB: b.name }, currentPair()));
+  return { ok: true, current: currentPair(), summary: d.summary, generatedAt: d.meta.generatedAt };
 }
 
 /** 重跑对比。comparing 为真时跳过，避免并发重复计算 */
@@ -126,6 +199,18 @@ function watchProject(dir) {
   }
 }
 
+/** 只监听当前对比的一对项目；切换项目对时先关掉旧句柄 */
+function rewatch() {
+  for (const w of watchers) {
+    try { w.close(); } catch (e) { /* 已关闭 */ }
+  }
+  watchers = [];
+  for (const d of [opts.dirA, opts.dirB]) {
+    const w = watchProject(d);
+    if (w) watchers.push(w);
+  }
+}
+
 /* ---------- 按需实时对比：现读磁盘，不依赖报告快照 ---------- */
 /** 项目名形态由目录名决定，进程内不变，缓存避免重复构造 */
 let _formsCache = null;
@@ -133,8 +218,8 @@ function getForms(meta) {
   if (_formsCache && _formsCache.dirA === meta.dirA && _formsCache.dirB === meta.dirB) return _formsCache;
   _formsCache = {
     dirA: meta.dirA, dirB: meta.dirB,
-    a: createNameForms(path.basename(meta.dirA)),
-    b: createNameForms(path.basename(meta.dirB)),
+    a: createNameForms(meta.prefixA || path.basename(meta.dirA)),
+    b: createNameForms(meta.prefixB || path.basename(meta.dirB)),
   };
   return _formsCache;
 }
@@ -165,6 +250,8 @@ function liveDiff(key) {
   const r = comparePair(fA, fB, forms.a, forms.b, {
     similarityThreshold: d.meta.threshold != null ? d.meta.threshold : opts.threshold,
     maxDiffLines: opts.maxDiffLines,
+    // 与快照用同一套别名，否则“只有包段不同”的文件在弹窗里会又变回“相似”
+    pathAliases: parsePathAliases(opts.pathAlias || []),
   });
   return {
     ok: true, key,
@@ -384,7 +471,24 @@ const server = http.createServer(async (req, res) => {
         ok: true, dirty, comparing, error: lastError,
         summary: d && d.summary, generatedAt: d && d.meta && d.meta.generatedAt,
         projectA: d && d.meta && d.meta.projectA, projectB: d && d.meta && d.meta.projectB,
+        dirA: opts.dirA, dirB: opts.dirB, nameA: opts.nameA, nameB: opts.nameB,
       });
+    }
+
+    if (req.method === 'GET' && p === '/api/projects') {
+      return sendJson(res, 200, {
+        ok: true,
+        current: currentPair(),
+        projects: projects.map((x) => ({
+          name: x.name, prefix: x.prefix, dir: x.dir, exists: fs.existsSync(x.dir),
+        })),
+      });
+    }
+
+    if (req.method === 'POST' && p === '/api/select') {
+      const body = await readBody(req);
+      const r = switchPair(body && body.a, body && body.b);
+      return sendJson(res, r.ok ? 200 : 400, r);
     }
 
     if (req.method === 'GET' && p === '/api/report') {
@@ -448,8 +552,9 @@ try {
   log('初始对比失败（服务仍会启动，可在页面上手动刷新）:', e.message);
 }
 
-watchProject(opts.dirA);
-watchProject(opts.dirB);
+// 报告可能对应上次在页面上选的另一对项目（adoptReportPair 已让 opts 跟随），
+// 故监听要在 ensureReport 之后挂，且只挂当前这一对。
+rewatch();
 
 server.on('error', (e) => {
   if (e.code === 'EADDRINUSE') {
@@ -463,8 +568,9 @@ server.on('error', (e) => {
 server.listen(port, () => {
   log('='.repeat(50));
   log(`对比服务已启动: http://localhost:${port}`);
-  log(`  项目A: ${opts.dirA}`);
-  log(`  项目B: ${opts.dirB}`);
+  log(`  项目A: ${opts.nameA || opts.dirA}  (${opts.dirA})`);
+  log(`  项目B: ${opts.nameB || opts.dirB}  (${opts.dirB})`);
+  log(`  可切换项目: ${projects.map((x) => x.name).join(' / ') || '（无）'}`);
   log('  实时提示: 监听到变更后通知，需手动刷新报告');
   log('='.repeat(50));
 });

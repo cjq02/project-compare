@@ -26,10 +26,13 @@ function runCompare(opts, envFile, log) {
     if (!fs.existsSync(d)) throw new Error(`目录不存在: ${d}`);
   }
 
-  const nameA = path.basename(dirA);
-  const nameB = path.basename(dirB);
-  const formsA = createNameForms(nameA);
-  const formsB = createNameForms(nameB);
+  const nameA = opts.nameA || path.basename(dirA);
+  const nameB = opts.nameB || path.basename(dirB);
+  // {PROJECT} 归一化用的前缀：仓库内模块目录与项目目录不同名时由 PROJECTS 单独指定
+  const prefixA = opts.prefixA || nameA;
+  const prefixB = opts.prefixB || nameB;
+  const formsA = createNameForms(prefixA);
+  const formsB = createNameForms(prefixB);
   const filter = compileFilter(opts.include, opts.exclude);
   const pathAliases = parsePathAliases(opts.pathAlias);
   const outDir = path.resolve(opts.out || './output');
@@ -47,8 +50,8 @@ function runCompare(opts, envFile, log) {
     filter.excludePatterns.forEach((p) => say(`  - ${p}`));
   }
   if (pathAliases.length) {
-    say(`路径别名 ${pathAliases.length} 条（仅影响配对，不改文件、不影响过滤）:`);
-    pathAliases.forEach((a) => say(`  ~ ${a.side}: ${a.anchor}${a.from}  =>  ${a.anchor}${a.to}`));
+    say(`路径别名 ${pathAliases.length} 条（仅影响配对与内容归一，不改文件、不影响过滤）:`);
+    pathAliases.forEach((a) => say(`  ~ ${a.side || '两侧'}: ${a.anchor}${a.from}  =>  ${a.anchor}${a.to}`));
   }
 
   say('[1/3] 扫描文件...');
@@ -111,11 +114,15 @@ function runCompare(opts, envFile, log) {
   const reportData = {
     meta: {
       projectA: nameA, projectB: nameB, dirA, dirB,
+      // 归一化前缀（供 /api/live-diff 现读磁盘时复用；与显示名可能不同）
+      prefixA, prefixB,
+      // 页面可切换的项目清单
+      projects: (opts.projects || []).map((p) => ({ name: p.name, prefix: p.prefix, dir: p.dir })),
       generatedAt: new Date().toISOString(),
       threshold: opts.threshold,
       includePatterns: filter.includePatterns,
       excludePatterns: filter.excludePatterns,
-      pathAliases: pathAliases.map((a) => `${a.side}: ${a.anchor}${a.from} => ${a.to}`),
+      pathAliases: pathAliases.map((a) => `${a.side || '两侧'}: ${a.anchor}${a.from} => ${a.to}`),
       excludedCount,
       envFile: envFile || null,
     },

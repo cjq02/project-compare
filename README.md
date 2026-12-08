@@ -90,6 +90,7 @@ Reporter     report.json + report.html + 控制台摘要
 | 键 | 说明 |
 |---|---|
 | `PROJECT_A` / `PROJECT_B` | 两个项目目录 |
+| `PROJECTS` | 页面下拉框里可切换的项目清单，见下节 |
 | `OUT_DIR` | 输出目录，默认 `./output` |
 | `PORT` | `server.js` 监听端口，默认 `18899` |
 | `THRESHOLD` | SIMILAR 阈值，0~1，默认 `0.8` |
@@ -120,6 +121,35 @@ EXCLUDE_FILES=
 - 块在下一个 `KEY=`（大写变量名）处结束 —— 以此界定边界，所以含 `=` 的规则不会被误当成新键
 - 行尾 `\` 表示「这一条还没写完」，用来把一条超长规则折行
 - **单行逗号分隔的老写法完全兼容**
+
+### 页面切换项目（PROJECTS）
+
+报告页顶部有两个下拉框，可以随时换一对项目对比，**不需要重启服务**：
+
+```ini
+PROJECTS=
+  lottery-fund        => D:\sizai\projects\lottery-fund
+  sport-asset         => D:\sizai\projects\sport-asset
+  demo-jdk21 | demo   => D:\sizai\projects\demo-jdk21
+```
+
+语法：`显示名 => 目录`，或 `显示名 | 模块前缀 => 目录`
+
+- **显示名**用于下拉框和报告列头
+- **模块前缀**用于 `{PROJECT}` 归一化。仓库里模块目录与项目目录不同名时**必须写**：
+  `demo-jdk21` 里是 `demo-api` / `demo-vue`，所以前缀要写 `demo`，
+  否则 `{PROJECT}-api/**` 一条都匹配不到
+- 只写目录（不写显示名）时，名称与前缀都取目录名
+- `PROJECT_A` / `PROJECT_B` 会自动补进清单，**不配 `PROJECTS` 时行为和以前完全一样**
+
+选择结果存在浏览器 **localStorage**（键 `project-compare:pair`）：
+
+- 打开页面时，若记住的项目对与服务端当前项目对不一致，会**自动切换并刷新**
+- 换机器、清缓存或换浏览器，就回到 `.env` 里的默认对
+- `file://` 直接打开报告时没有服务，下拉框会隐藏
+
+切换后服务会重跑对比并覆盖 `output/report.html` / `report.json`；
+重启服务时，服务会让 `PROJECT_A/B` **跟随已生成的报告**，不会悄悄换回 `.env` 默认对。
 
 ---
 
@@ -159,27 +189,24 @@ Java 包名的**项目前缀**已经被归一化了 —— `com/jiujie/lottery/f
 
 ```ini
 PATH_ALIAS=
-  A com/jiujie/{pkgpath}/  common => base
+  com/jiujie/{pkgpath}/  common => base
 ```
 
-语法：`侧别(A|B)  锚点前缀  旧段 => 新段`
+语法：`[侧别(A|B)]  锚点前缀  旧段 => 新段`
 
-- **只作用于指定的一侧** —— A、B 各自归一化，所以必须带侧别
+- **侧别可省略，省略时两侧都改（推荐）** —— 规则本质是「同一段包在两侧叫法不同」，两边统一成同一个名字才能配上对。只改一侧时，换一对项目就会失衡：A 的 `common` 改成 `base`、B 仍是 `common`，反而把本可配对的 75 个文件拆散
 - **只在锚点之后命中「整段」时才替换** —— `commonx/` 不会被误伤
 - **同时作用于配对键和内容比对** —— 只改配对键是不够的：两个文件的 `package` / `import` 行仍是 `...common.annotation` 与 `...base.annotation`，归一化后依然不同，状态会停在「相似」。加上内容别名后才会判为「仅项目名不同」
 - **不改磁盘上的文件，也不参与 INCLUDE/EXCLUDE 过滤** —— 过滤已按真实路径完成，别名不会反过来改变过滤结果
 
-### 为什么必须带侧别和锚点
+### 为什么必须带锚点
 
-不能做全局段替换，两个原因：
+不能做全局段替换：`{PROJECT}-vue/src/common/` 也含 `common` 段，全局替换会误伤前端目录。锚点把替换限定在包路径内。
 
-1. **A 项目同时存在 `common/` 与 `base/` 两个包**，两边都归一成同一个名字会在 A 内部撞车
-2. `{PROJECT}-vue/src/common/` 也含 `common` 段，全局替换还会误伤前端目录
-
-以 lottery-fund ↔ sport-asset 实测：
+两侧同时归一为什么不会撞车 —— 以 lottery-fund ↔ sport-asset 实测：
 
 ```
-A 自身 common ∩ base    0 个   ← 别名不会在 A 内部撞车
+A 自身 common ∩ base    0 个   ← 两侧都归一也不会在 A 内部撞车
 A common     ∩ B base  71 个   ← 别名的收益
 A base       ∩ B base   0 个   ← 不会误配
 ```
@@ -188,7 +215,7 @@ A base       ∩ B base   0 个   ← 不会误配
 
 ### 报告里的表现
 
-别名只改**配对键**，所以报告的 `key` 会显示别名后的形式，但 A/B 两列显示的仍是真实路径：
+别名改的是**归一化后的配对键与内容**，磁盘文件不动，所以报告的 `key` 会显示别名后的形式，但 A/B 两列显示的仍是真实路径：
 
 ```
 key = {PROJECT}-api/src/main/java/com/jiujie/{pkgpath}/base/Constants.java
@@ -223,6 +250,8 @@ key = {PROJECT}-api/src/main/java/com/jiujie/{pkgpath}/base/Constants.java
 |---|---|---|
 | GET | `/api/state` | 摘要 + 是否有未刷新的变更 |
 | GET | `/api/report` | 完整对比数据 |
+| GET | `/api/projects` | 可切换的项目清单 + 当前项目对 |
+| POST | `/api/select` | 切换对比项目对 `{ a, b }`（目录或显示名），并重跑对比 |
 | GET | `/api/events` | SSE：项目文件变更提示 |
 | GET | `/api/live-diff?key=` | 现读磁盘计算对比（弹窗用，非快照） |
 | GET | `/api/diff-tools` | 可用的 IDE 对比工具及默认值 |

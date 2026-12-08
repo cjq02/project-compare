@@ -21,8 +21,16 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; }
-  header { background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 20px; flex-shrink: 0; }
+  header { background: var(--card); border-bottom: 1px solid var(--border); padding: 10px 20px; flex-shrink: 0; display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
   header h1 { margin: 0; font-size: 17px; }
+  .pair { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .pair select { padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; font-size: 12px; background: #fff; color: var(--text); max-width: 230px; }
+  .pair .swap { padding: 3px 9px; border: 1px solid var(--border); border-radius: 6px; background: #fff; cursor: pointer; font-size: 13px; line-height: 1.2; color: var(--text); }
+  .pair .swap:hover { background: var(--hover); }
+  .switching { position: fixed; inset: 0; background: rgba(246,248,250,.82); display: none; align-items: center; justify-content: center; gap: 10px; z-index: 80; font-size: 14px; color: var(--muted); }
+  .switching.open { display: flex; }
+  .spinner { width: 16px; height: 16px; border: 2px solid var(--border); border-top-color: #0969da; border-radius: 50%; animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .cards { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px 20px 0; flex-shrink: 0; align-items: stretch; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 6px 14px; min-width: 96px; }
   .card .num { font-size: 19px; font-weight: 700; line-height: 1.2; }
@@ -181,6 +189,13 @@
 <body>
 <header>
   <h1>项目公共代码对比报告</h1>
+  <div class="pair" id="pairBar" style="display:none">
+    <span>项目 A</span>
+    <select id="selA" title="选择项目 A"></select>
+    <button class="swap" id="swapBtn" title="交换 A / B">⇄</button>
+    <span>项目 B</span>
+    <select id="selB" title="选择项目 B"></select>
+  </div>
 </header>
 <div class="cards" id="cards"></div>
 <div class="toolbar">
@@ -261,6 +276,7 @@
   <button class="sbtn ghost" id="liveClose">忽略</button>
 </div>
 <div class="ctxmenu" id="ctxmenu" style="display:none"></div>
+<div class="switching" id="switching"><span class="spinner"></span><span>正在切换对比项目并重新对比…</span></div>
 <div class="toast" id="toast" style="display:none"></div>
 <script>
 const DATA = /*__DATA__*/null;
@@ -886,6 +902,104 @@ if(location.protocol==='http:'||location.protocol==='https:'){
 })();
 
 render();
+
+/* ---------- 项目切换：下拉选择，结果存 localStorage ---------- */
+const PAIR_KEY='project-compare:pair';
+function normDir(d){return String(d||'').replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase();}
+function readSavedPair(){
+  try{const o=JSON.parse(localStorage.getItem(PAIR_KEY)||'null');return o&&o.a&&o.b?o:null;}catch(e){return null;}
+}
+function writeSavedPair(a,b){
+  try{localStorage.setItem(PAIR_KEY,JSON.stringify({a,b}));}catch(e){/* 隐私模式等：忽略 */}
+}
+let PROJECTS=[];
+let switching=false;
+
+/** 把任意写法解析成清单里的规范目录；不在清单中返回 null */
+function canonDir(d){
+  const k=normDir(d);
+  const p=PROJECTS.find(x=>normDir(x.dir)===k);
+  return p?p.dir:null;
+}
+
+/** 填充两个下拉框。DATA.meta.projects 已内嵌清单，服务不可达时也能显示当前这一对 */
+function fillPairBar(){
+  const bar=document.getElementById('pairBar');
+  const sa=document.getElementById('selA'), sb=document.getElementById('selB');
+  if(!PROJECTS.length){ bar.style.display='none'; return; }
+  bar.style.display='';
+  const opts=PROJECTS.map(p=>'<option value="'+esc(p.dir)+'">'+esc(p.name)+(p.exists===false?'（目录不存在）':'')+'</option>').join('');
+  const keepA=sa.value, keepB=sb.value;
+  sa.innerHTML=opts; sb.innerHTML=opts;
+  const saved=readSavedPair();
+  sa.value=canonDir(keepA)||canonDir(saved&&saved.a)||canonDir(DATA.meta.dirA)||PROJECTS[0].dir;
+  sb.value=canonDir(keepB)||canonDir(saved&&saved.b)||canonDir(DATA.meta.dirB)||(PROJECTS[1]||PROJECTS[0]).dir;
+  if(normDir(sa.value)===normDir(sb.value)){
+    const alt=PROJECTS.find(p=>normDir(p.dir)!==normDir(sa.value));
+    if(alt) sb.value=alt.dir;
+  }
+}
+
+function showSwitching(on){
+  document.getElementById('switching').classList.toggle('open',!!on);
+}
+
+/** 切到指定项目对：写 localStorage -> 请求服务重算 -> 刷新页面 */
+async function applyPair(a,b){
+  if(switching) return false;
+  const an=PROJECTS.find(p=>normDir(p.dir)===normDir(a));
+  const bn=PROJECTS.find(p=>normDir(p.dir)===normDir(b));
+  if(!an||!bn){ toast('该项目不在清单中，请检查 .env 的 PROJECTS','err'); return false; }
+  if(normDir(an.dir)===normDir(bn.dir)){ toast('项目 A 与 B 不能相同','err'); return false; }
+  switching=true; showSwitching(true);
+  try{
+    const res=await fetch('/api/select',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({a:an.dir,b:bn.dir})});
+    const o=await res.json();
+    if(!o.ok){ toast(o.error||'切换失败','err'); return false; }
+    writeSavedPair(an.dir,bn.dir);
+    location.reload();
+    return true;
+  }catch(err){
+    toast('切换失败：'+err.message,'err');
+    return false;
+  }finally{
+    switching=false; showSwitching(false);
+  }
+}
+
+async function onPairChange(){
+  const sa=document.getElementById('selA'), sb=document.getElementById('selB');
+  const ok=await applyPair(sa.value,sb.value);
+  if(!ok){ sa.value=canonDir(DATA.meta.dirA)||sa.value; sb.value=canonDir(DATA.meta.dirB)||sb.value; }
+}
+
+(function initPair(){
+  PROJECTS=(DATA.meta.projects||[]).slice();
+  fillPairBar();
+  document.getElementById('selA').addEventListener('change',onPairChange);
+  document.getElementById('selB').addEventListener('change',onPairChange);
+  document.getElementById('swapBtn').addEventListener('click',()=>{
+    const sa=document.getElementById('selA'), sb=document.getElementById('selB');
+    const t=sa.value; sa.value=sb.value; sb.value=t;
+    onPairChange();
+  });
+  // file:// 直接打开时没有服务，无法切换；隐藏下拉框
+  if(location.protocol!=='http:'&&location.protocol!=='https:'){
+    document.getElementById('pairBar').style.display='none';
+    return;
+  }
+  fetch('/api/projects').then(r=>r.json()).then(o=>{
+    if(!o||!o.ok) return;
+    PROJECTS=o.projects||PROJECTS;
+    fillPairBar();
+    // 浏览器记住的选择与服务端当前项目对不一致时，以 localStorage 为准自动切换
+    const saved=readSavedPair();
+    const a=canonDir(saved&&saved.a), b=canonDir(saved&&saved.b);
+    const cur=o.current||{};
+    if(a&&b&&(normDir(a)!==normDir(cur.a)||normDir(b)!==normDir(cur.b))) applyPair(a,b);
+  }).catch(()=>{ /* 服务不可达：保持报告内嵌的清单 */ });
+})();
 </script>
 </body>
 </html>

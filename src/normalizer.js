@@ -30,12 +30,18 @@ function createNameForms(name) {
  * 路径归一化：
  *  1. 包路径段（斜杠形态）跨目录，先整体替换：com/jiujie/lottery/fund/x -> com/jiujie/{pkgpath}/x
  *  2. 再做模块前缀（连字符形态）替换：lottery-fund-vue -> {PROJECT}-vue
+ *
+ * 斜杠形态必须按「整段」匹配：单段项目名（如 demo）的斜杠形态就是 demo 本身，
+ * 朴素子串替换会把模块前缀 demo-api 也吃成 {pkgpath}-api，导致整侧文件全被过滤。
  * @param {string} relPath 相对路径（/ 分隔）
  * @param {{kebab: string, slash: string}} nameForms createNameForms() 的返回值
  */
 function normalizePathKey(relPath, nameForms) {
   let p = relPath;
-  if (nameForms.slash) p = p.split(nameForms.slash).join('{pkgpath}');
+  if (nameForms.slash) {
+    const re = new RegExp('(^|/)' + escapeRegExp(nameForms.slash) + '(?=/|$)', 'g');
+    p = p.replace(re, (m, pre) => pre + '{pkgpath}');
+  }
   const name = nameForms.kebab;
   const lower = name.toLowerCase();
   return p
@@ -50,33 +56,39 @@ function normalizePathKey(relPath, nameForms) {
 
 /**
  * 解析 PATH_ALIAS 规则
- * 语法：侧别(A|B)  锚点前缀  旧段 => 新段
- * 例：  A com/jiujie/{pkgpath}/  common => base
+ * 语法：[侧别(A|B)]  锚点前缀  旧段 => 新段
+ * 例：  A com/jiujie/{pkgpath}/  common => base   （只作用于 A 侧）
+ *       com/jiujie/{pkgpath}/    common => base   （两侧都改，推荐）
  *
- * 为什么必须带侧别和锚点：
- *  - A 项目同时存在 common/ 与 base/ 两个包，做全局段替换必然在 A 内部撞车
- *  - {PROJECT}-vue/src/common/ 也含 common 段，全局替换还会误伤前端目录
- * 故规则须指明作用于哪一侧、以及从哪个锚点之后才生效。
+ * 为什么推荐省略侧别（两侧都改）：
+ *  - 规则本质是「同一段包在两侧叫法不同」，两侧统一成同一个名字才能配上对
+ *  - 只改一侧时，换一对项目就会失衡：A 的 common 改成 base、B 仍是 common，
+ *    反而把本可配对的文件拆散了（多项目切换时必然遇到）
+ *  - 两侧同时归一不会撞车：from 与 to 在两个项目内不会同时存在同名文件
+ *    （实测 lottery-fund 自身 common ∩ base = 0、A base ∩ B base = 0）
+ *
+ * 侧别仍保留：确实只需改一侧时可显式写 A / B。
+ * 锚点用于避免误伤同名段：A 同时有 common/ 与 base/，且前端也有 src/common/。
  *
  * @param {string[]} lines splitList() 的返回值
- * @returns {{side:'A'|'B', anchor:string, from:string, to:string}[]}
+ * @returns {{side:'A'|'B'|null, anchor:string, from:string, to:string}[]}
  */
 function parsePathAliases(lines) {
   const out = [];
   for (const raw of lines || []) {
     const s = String(raw).trim();
     if (!s) continue;
-    const m = /^([ABab])\s+(.+?)\s*=>\s*(\S+)$/.exec(s);
+    const m = /^(?:([ABab])\s+)?(.+?)\s*=>\s*(\S+)$/.exec(s);
     if (!m) {
-      throw new Error(`PATH_ALIAS 格式错误，应为 "A 锚点前缀 旧段 => 新段"，实际: ${raw}`);
+      throw new Error(`PATH_ALIAS 格式错误，应为 "[A|B] 锚点前缀 旧段 => 新段"，实际: ${raw}`);
     }
     const left = m[2].trim();
     const sp = left.search(/\s+\S+$/);          // 最后一个空白分隔符之前是锚点
     if (sp === -1) {
-      throw new Error(`PATH_ALIAS 缺少锚点前缀，应为 "A 锚点前缀 旧段 => 新段"，实际: ${raw}`);
+      throw new Error(`PATH_ALIAS 缺少锚点前缀，应为 "[A|B] 锚点前缀 旧段 => 新段"，实际: ${raw}`);
     }
     out.push({
-      side: m[1].toUpperCase(),
+      side: m[1] ? m[1].toUpperCase() : null,
       anchor: left.slice(0, sp).trim(),
       from: left.slice(sp).trim(),
       to: m[3].trim(),
@@ -96,7 +108,7 @@ function applyPathAliases(key, aliases, side) {
   if (!aliases || !aliases.length) return key;
   let p = key;
   for (const a of aliases) {
-    if (a.side !== side) continue;
+    if (a.side && a.side !== side) continue;
     const at = p.indexOf(a.anchor);            // 锚点在路径中段，不能用 startsWith
     if (at === -1) continue;
     const head = p.slice(0, at + a.anchor.length);
@@ -132,7 +144,7 @@ function applyContentAliases(text, aliases, side) {
   if (!aliases || !aliases.length) return text;
   let out = text;
   for (const a of aliases) {
-    if (a.side !== side) continue;
+    if (a.side && a.side !== side) continue;
     const slashAnchor = a.anchor.replace(/\/+$/, '');
     const dotAnchor = slashAnchor.split('/').join('.').split('{pkgpath}').join('{pkg}');
     // 分隔符本身是段边界，故边界只排除标识符字符，不排 . 与 /
@@ -152,6 +164,19 @@ function applyContentAliases(text, aliases, side) {
  */
 function normalizeContent(text, nameForms) {
   let out = text.replace(/\r\n/g, '\n');
+  const kebab = nameForms.kebab;
+  // 单段项目名（如 demo）的 kebab/camel/snake/dot/slash 是同一个字符串，
+  // 朴素全局替换会把包名、模块前缀、驼峰前缀都归到同一个占位符，
+  // 从而与多段项目名（lottery-fund -> {pkg}/{pkgpath}/{camel}...）对不上。
+  // 这里按上下文先精确替换，使两类项目名的占位符口径一致。
+  if (!/[-_\s]/.test(kebab)) {
+    const n = escapeRegExp(kebab);
+    const put = (re, token) => { out = out.replace(re, token); };
+    put(new RegExp('(?<=\\.)' + n + '(?![A-Za-z0-9_$])', 'g'), '{pkg}');        // com.jiujie.demo.x
+    put(new RegExp('(?<=/)' + n + '(?=/)', 'g'), '{pkgpath}');                  // com/jiujie/demo/x
+    put(new RegExp('(?<![A-Za-z0-9_$])' + n + '(?=[A-Z])', 'g'), '{camel}');    // demoController
+    put(new RegExp('(?<![A-Za-z0-9_$])' + n + '(?=_)', 'g'), '{snake}');        // demo_vue
+  }
   for (const form of nameForms.forms) {
     out = out.split(form).join(`{${formPlaceholderSuffix(form)}}`);
   }
