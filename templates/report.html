@@ -96,7 +96,7 @@
   .tag.t-MIXED { background: #fff8c5; color: #9a6700; border-color: #bf870055; cursor: default; }
   .tag.disabled { cursor: default; }
 
-  .overlay { position: fixed; inset: 0; background: rgba(140,150,160,.45); display: none; z-index: 50; }
+  .overlay { position: fixed; inset: 0; background: rgba(140,150,160,.45); display: none; z-index: 70; }
   .overlay.open { display: flex; align-items: stretch; justify-content: stretch; }
   .modal { background: var(--card); width: 100vw; height: 100vh; display: flex; flex-direction: column; }
   .modal-head { padding: 12px 18px; border-bottom: 1px solid var(--border); flex-shrink: 0; position: relative; }
@@ -126,13 +126,23 @@
   .sync-msg.ok { color: #1a7f37; }
   .sync-msg.err { color: #cf222e; }
 
-  /* 实时提示条 */
+  /* 常驻的对比刷新条：右下角一直在，变更/失败时变色 */
   .livebar { position: fixed; right: 16px; bottom: 16px; z-index: 60; display: flex; align-items: center; gap: 10px;
     background: #24292f; color: #fff; padding: 9px 14px; border-radius: 8px; font-size: 13px;
     box-shadow: 0 6px 24px rgba(0,0,0,.28); }
-  .livebar .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #d4a72c; flex-shrink: 0; }
+  .livebar .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #8b949e; flex-shrink: 0; }
   .livebar .sbtn { background: #fff; border-color: #fff; }
-  .livebar .sbtn.ghost { background: transparent; color: #fff; border-color: #6e7681; }
+  .livebar .sbtn.ghost { display: none; background: transparent; color: #fff; border-color: #6e7681; }
+  /* 就绪态：白底，降低存在感，但按钮始终可用 */
+  .livebar.idle { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+  .livebar.idle .live-dot { background: #1a7f37; }
+  .livebar.idle .sbtn { background: #0969da; color: #fff; border-color: #0969da; }
+  .livebar.idle .sbtn:hover { background: #0860c4; }
+  .livebar.changed .live-dot { background: #d4a72c; }
+  .livebar.changed .sbtn.ghost { display: inline-block; }
+  .livebar.busy .live-dot { background: #0969da; animation: pulse 1s ease-in-out infinite; }
+  .livebar.error .live-dot { background: #cf222e; }
+  @keyframes pulse { 50% { opacity: .35; } }
   .modal-body { flex: 1; overflow: auto; }
   .diff-table { border-collapse: collapse; width: 100%; font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.55; }
   .diff-table th { position: sticky; top: 0; background: #f0f2f5; z-index: 2; padding: 6px 10px; text-align: left; border-bottom: 1px solid var(--border); font-size: 12px; }
@@ -269,9 +279,9 @@
     <div class="modal-body" id="modalBody"></div>
   </div>
 </div>
-<div class="livebar" id="livebar" style="display:none">
+<div class="livebar idle" id="livebar">
   <span class="live-dot"></span>
-  <span id="liveText">项目有变更</span>
+  <span id="liveText">报告已生成</span>
   <button class="sbtn" id="liveRefresh">重新对比并刷新</button>
   <button class="sbtn ghost" id="liveClose">忽略</button>
 </div>
@@ -856,35 +866,40 @@ document.getElementById('syncOk').addEventListener('click',async ()=>{
   }finally{ btn.disabled=false; }
 });
 
-/* ---------- 实时提示：SSE + 手动刷新 ---------- */
-function showLive(text){
+/* ---------- 常驻的对比刷新条：右下角总在，变更/失败时变色 ---------- */
+const LIVE_STATES=['idle','changed','busy','error'];
+function showLive(text, state){
   const bar=document.getElementById('livebar');
+  bar.classList.remove(...LIVE_STATES);
+  bar.classList.add(LIVE_STATES.indexOf(state)===-1?'changed':state);
   document.getElementById('liveText').textContent=text||'项目有变更';
-  bar.style.display='';
 }
-document.getElementById('liveClose').addEventListener('click',()=>{document.getElementById('livebar').style.display='none';});
+// 忽略：不隐藏整条，只回到「就绪」，对比按钮仍可用
+document.getElementById('liveClose').addEventListener('click',()=>{showLive('报告已生成','idle');});
 document.getElementById('liveRefresh').addEventListener('click',async ()=>{
   const btn=document.getElementById('liveRefresh');
-  btn.disabled=true; btn.textContent='对比中…';
+  btn.disabled=true; btn.textContent='对比中…'; showLive('正在重新对比…','busy');
   try{
     const r=await fetch('/api/refresh',{method:'POST'});
     const o=await r.json();
     if(o.ok) location.reload();
-    else showLive('刷新失败：'+(o.error||'未知错误'));
-  }catch(err){ showLive('刷新失败：'+err.message); }
+    else showLive('刷新失败：'+(o.error||'未知错误'),'error');
+  }catch(err){ showLive('刷新失败：'+err.message,'error'); }
   finally{ btn.disabled=false; btn.textContent='重新对比并刷新'; }
 });
-// 仅在通过服务访问时连接 SSE；file:// 直接打开时跳过（同步按钮也会提示不可用）
+// 仅在通过服务访问时连接 SSE；file:// 直接打开时没有服务，隐藏刷新条
 if(location.protocol==='http:'||location.protocol==='https:'){
   try{
     const es=new EventSource('/api/events');
     es.onmessage=(ev)=>{
       let o={}; try{o=JSON.parse(ev.data);}catch(e){return;}
-      if(o.type==='changed') showLive(o.reason==='sync'?'文件已同步，报告已过期':'项目文件有变更');
-      else if(o.type==='error') showLive('对比失败：'+(o.message||''));
+      if(o.type==='changed') showLive(o.reason==='sync'?'文件已同步，报告已过期':'项目文件有变更','changed');
+      else if(o.type==='error') showLive('对比失败：'+(o.message||''),'error');
     };
     // 断线由 EventSource 自动重连
   }catch(e){ /* 忽略 */ }
+}else{
+  document.getElementById('livebar').style.display='none';
 }
 
 /* ---------- 顶部 ---------- */
