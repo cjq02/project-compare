@@ -152,12 +152,16 @@ function resolveOptions(env, cli) {
   const dirB = (dirs[1] || env.PROJECT_B || '').replace(/\\/g, '/');
   const num = (v, dflt) => (v === undefined || v === '' || Number.isNaN(Number(v)) ? dflt : Number(v));
   const projects = parseProjects(env.PROJECTS, dirA, dirB);
+  // 未显式指定默认对（CLI 目录 / PROJECT_A / PROJECT_B）时，取 PROJECTS 清单前两项
+  const pickDefault = (index) => (projects[index] ? projects[index].dir : '');
+  const finalA = dirA || pickDefault(0);
+  const finalB = dirB || pickDefault(1);
   const pick = (dir) => projects.find((p) => dirKey(p.dir) === dirKey(dir)) || null;
-  const projA = pick(dirA);
-  const projB = pick(dirB);
+  const projA = pick(finalA);
+  const projB = pick(finalB);
   return {
-    dirA,
-    dirB,
+    dirA: finalA,
+    dirB: finalB,
     // 显示名与归一化前缀：页面切换项目时由 server 覆写
     nameA: projA ? projA.name : '',
     prefixA: projA ? projA.prefix : '',
